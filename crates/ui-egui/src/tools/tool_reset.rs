@@ -13,7 +13,8 @@
 //! are shared by the tools that show them (Strength by Blur, Sharpen and Smudge). Resetting one of
 //! those tools resets the shared field too. Sample All Layers is kept per tool, and so are the
 //! Tolerance, Anti-alias and Contiguous of the Magic Wand, Paint Bucket and Magic Eraser (#27099) and
-//! the marquees' and lassos' Feather and Anti-alias: resetting a tool resets only its own.
+//! the marquees' and lassos' Feather and Anti-alias, and the marquees' Style (#33536): resetting a tool resets only
+//! its own.
 //! [`reset_options`] lists the fields of each tool. The selection tools also go back to New
 //! Selection, and the painting tools (the ones with a brush in the options bar) get their starting
 //! brush (`paint_mouse::fresh_brush`: the Brush tool's 13 px soft round, the default brush for the
@@ -158,6 +159,7 @@ fn reset_all(app: &mut PhotocraftApp) {
     app.ui.frame_tool = Default::default();
     let zoom_in = app.ui.tool_options.zoom_in;
     *app.ui.tool_options = ToolOptions { zoom_in, ..ToolOptions::default() };
+    app.ui.tool_options.sync_shape_stroke(app.ui.tool);
     // Resize Windows to Fit (Preferences › Zoom Resizes Windows) goes back to off (#18192).
     app.session.prefs.edit(|p| p.general.zoom_resizes_windows = false);
     app.ui.artboard_tool = Default::default();
@@ -222,9 +224,9 @@ fn kept_by_reset_tool(tool: Tool) -> &'static [&'static str] {
         Tool::PathSelection => &["path_select_all_layers"],
         // The units the Shape bar shows its stroke width and Radius in (#16812) are not measured for Reset Tool: they
         // keep what they hold, as they did before they were listed.
-        Tool::Line | Tool::Rectangle | Tool::Triangle | Tool::EllipseShape | Tool::Polygon | Tool::Star | Tool::CustomShape => {
-            &["shape_stroke_width_unit", "shape_radius_unit"]
-        }
+        Tool::Line | Tool::Rectangle | Tool::Triangle | Tool::Polygon | Tool::Star | Tool::CustomShape => &["shape_stroke_width_unit", "shape_radius_unit"],
+        // The Path Options in its gear are the Pen's too (#13233): resetting the Ellipse leaves them.
+        Tool::EllipseShape => &["shape_stroke_width_unit", "shape_radius_unit", "path_options"],
         _ => &[],
     }
 }
@@ -245,7 +247,10 @@ pub fn reset_options(o: &mut ToolOptions, tool: Tool) {
     if keys.is_empty() {
         return;
     }
-    // A tool whose every option Reset Tool keeps (Path Selection's Select:, #13272) rebuilds nothing: the round
+    if keys.contains(&"stroke_width") {
+        o.prepare_shape_stroke_reset(tool);
+    }
+    // A tool whose every option Reset Tool keeps rebuilds nothing: the round
     // trip below would clear the options serde skips, such as the Adjustment Brush's followed adjustment.
     if keys.iter().all(|k| kept.contains(k)) {
         reset_sample_all(o, tool);
@@ -326,6 +331,10 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         (anti_alias) => {
             "shared_anti_alias"
         };
+        // Blur's, by its stored name; [`ToolOptions::strength`] says why.
+        (strength) => {
+            "blur_strength"
+        };
         ($f:ident) => {
             stringify!($f)
         };
@@ -347,9 +356,8 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
             transform,
             warp_guides
         ),
-        Tool::RectMarquee | Tool::EllipseMarquee => {
-            reset!(marquee_style, marquee_width, marquee_height, marquee_ratio, marquee_size, marquee_unit, marquee_height_unit)
-        }
+        Tool::RectMarquee => reset!(rect_marquee),
+        Tool::EllipseMarquee => reset!(ellipse_marquee),
         // Feather and Anti-alias are the tool's own entries (`PER_TOOL_FIELDS`); these have no other option.
         Tool::SingleRowMarquee | Tool::SingleColumnMarquee | Tool::Lasso | Tool::PolygonLasso => &[],
         Tool::MagneticLasso => reset!(magnetic),
@@ -428,14 +436,14 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::CloneStamp => reset!(clone_aligned, clone_sample),
         Tool::ArtHistoryBrush => reset!(art_history_style, art_history_area, art_history_tolerance),
         Tool::PatternStamp => reset!(pattern_stamp_aligned, pattern_stamp_impressionist, pattern_stamp_scale, pattern_stamp_angle, pattern_stamp_pattern),
-        Tool::Blur => reset!(strength, protect_detail, blur_mode),
-        Tool::Sharpen => reset!(strength, protect_detail, sharpen_mode),
-        Tool::Smudge => reset!(strength, finger_painting, smudge_mode),
+        Tool::Blur => reset!(strength, blur_mode),
+        Tool::Sharpen => reset!(sharpen_strength, protect_detail, sharpen_mode),
+        Tool::Smudge => reset!(smudge_strength, finger_painting, smudge_mode),
         Tool::Dodge | Tool::Burn => reset!(tone_range, exposure, protect_tones),
         Tool::Sponge => reset!(sponge_mode, sponge_flow, vibrance),
         Tool::Slice => reset!(slice_style, slice_width, slice_height),
         Tool::Pen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, pen_auto_add_delete, path_options),
-        Tool::CurvaturePen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op),
+        Tool::CurvaturePen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, path_options),
         Tool::FreeformPen => reset!(vector_mode, align_edges, pen_path_op, pen_path_mode_op, curve_fit),
         Tool::Line => reset!(
             shape_mode,
@@ -509,7 +517,31 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
             triangle_corner_radius,
             line_weight
         ),
-        Tool::EllipseShape | Tool::Polygon | Tool::Star | Tool::CustomShape => {
+        // The Ellipse's gear settings are its own (#13233).
+        Tool::EllipseShape => reset!(
+            shape_mode,
+            shape_path_op,
+            shape_fill,
+            shape_fill_color,
+            shape_fill_cmyk,
+            stroke_width,
+            shape_stroke_width_unit,
+            shape_radius_unit,
+            shape_stroke_color,
+            shape_stroke_cmyk,
+            shape_stroke,
+            shape_fill_gradient,
+            shape_stroke_gradient,
+            corner_radius,
+            align_edges,
+            polygon_sides,
+            star_points,
+            polygon_corner_radius,
+            line_weight,
+            ellipse_gear,
+            path_options,
+        ),
+        Tool::Polygon | Tool::Star | Tool::CustomShape => {
             reset!(
                 shape_mode,
                 shape_path_op,
@@ -576,7 +608,12 @@ mod tests {
                     .chain(ToolOptions::has_selection_mode(tool).then_some("selection_modes"))
             })
             .collect();
+        assert!(!listed.contains("shape_stroke_memory"), "internal group memory is not a preset option");
         for k in all.keys() {
+            // Group bookkeeping is restored with preferences, never owned or copied by a tool preset.
+            if k == "shape_stroke_memory" {
+                continue;
+            }
             assert!(listed.contains(k.as_str()), "{k} is no tool's option");
         }
         for k in listed {

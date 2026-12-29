@@ -36,6 +36,8 @@ mod rename_history_name_tests;
 mod tests;
 
 #[cfg(test)]
+mod alpha_target_quick_mask_eye_tests;
+#[cfg(test)]
 mod bitmap_name_tests;
 #[cfg(test)]
 mod calculations_new_document_tests;
@@ -48,6 +50,12 @@ mod reorder_history_tests;
 #[cfg(test)]
 mod toggle_colors_tests;
 
+#[cfg(test)]
+mod spot_options_history_tests;
+
+#[cfg(test)]
+mod spot_mode_gates_tests;
+
 // ---------------------------------------------------------------------------------------------
 // Enabled predicates
 
@@ -57,6 +65,11 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
 fn can_new_channel(s: &Session) -> std::result::Result<(), String> {
     let active = s.active().ok_or("no document open")?;
     if active.doc.mode == ColorMode::Bitmap { Err("not available in Bitmap mode".into()) } else { limit::active_has_room(s) }
+}
+/// New Spot Channel, unlike New Channel, is not available in 32-bit documents either (#32128).
+fn can_new_spot(s: &Session) -> std::result::Result<(), String> {
+    can_new_channel(s)?;
+    if s.active().is_some_and(|d| d.doc.depth == photocraft_color::SampleType::F32) { Err("not available in 32-bit documents".into()) } else { Ok(()) }
 }
 /// The key was not measured in Multichannel, whose inks are its image: there is no composite under them to show.
 fn can_toggle_colors(s: &Session) -> std::result::Result<(), String> {
@@ -79,8 +92,13 @@ fn can_delete_channel(s: &Session) -> std::result::Result<(), String> {
     has_channels(s)?;
     refuse_last_channel(s)
 }
-fn can_merge_spot(s: &Session) -> std::result::Result<(), String> {
+/// Merge Spot Channel has a spot channel to merge and colours to print its ink in: Grayscale has none (#32128).
+fn has_spot_to_merge(s: &Session) -> std::result::Result<(), String> {
     has_spot(s)?;
+    if s.active().is_some_and(|d| d.doc.mode == ColorMode::Grayscale) { Err("not available in Grayscale mode".into()) } else { Ok(()) }
+}
+fn can_merge_spot(s: &Session) -> std::result::Result<(), String> {
+    has_spot_to_merge(s)?;
     refuse_last_channel(s)
 }
 /// What a call of Delete Channel or Merge Spot Channel needs before the command's own checks. The last-channel rule
@@ -88,7 +106,7 @@ fn can_merge_spot(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn removal_call_enabled(s: &Session, id: &str) -> Option<std::result::Result<(), String>> {
     match id {
         "channel.delete" => Some(has_channels(s)),
-        "channel.mergeSpot" => Some(has_spot(s)),
+        "channel.mergeSpot" => Some(has_spot_to_merge(s)),
         _ => None,
     }
 }
@@ -153,9 +171,12 @@ pub fn channels_json(st: &DocState) -> Value {
     let v = &st.channel_view;
     let colors = color_count(doc);
     let composite_visible = v.visible_colors(colors) == colors;
+    // A Duotone document's one channel is named after its inks (#30456).
+    let duotone = duotone_channel_name(doc);
     json!({
-        "composite": composite_name(mode),
+        "composite": duotone.unwrap_or(composite_name(mode)),
         "colors": color_names(mode).iter().enumerate().map(|(k, n)| {
+            let n = duotone.unwrap_or(n);
             let visible = if mode == ColorMode::Indexed { composite_visible } else { v.color_visible(k) };
             json!({ "name": n, "visible": visible })
         }).collect::<Vec<_>>(),
@@ -207,6 +228,8 @@ mod alpha_names_tests;
 #[cfg(test)]
 mod channel_limit_tests;
 #[cfg(test)]
+mod duotone_name_tests;
+#[cfg(test)]
 mod mode_change_view_tests;
 #[cfg(test)]
 mod split_names_tests;
@@ -246,18 +269,20 @@ pub use targeting::uses_multichannel_shortcuts;
 pub use targeting::{
     FILL_KEY_IDS, INK_FILTERS, follows_filter_mask, follows_target, follows_vector_mask_target, gray_target, ink_filter_refusal, read_target_surface,
 };
+pub use targeting::{InkTone, invert_region, is_multichannel_ink, is_spot_target, multichannel_grey, tone_rgba8, turned_over_within};
 use targeting::{SLOT_KEY, target_cmd, target_slot};
 pub use targeting::{can_extend_target, joint_alpha_of_stroke};
 pub(crate) use targeting::{
     channel_surface_for_filter, clear_channel, clear_color_channel, cut_color_channel, filter_mask_layer, filters_every_ink, filters_target_a_channel,
     mask_target_enabled, routed, targeted_channel,
 };
-pub use targeting::{invert_region, is_spot_target};
 pub use tone_target::{ToneTarget, resolve_tone_target};
-pub use view::{ChannelTarget, ChannelView, QuickMaskOptions, color_names, composite_name, display_mode, joint_alpha, target_layer_mask_on_redo};
+pub use view::{
+    ChannelTarget, ChannelView, QuickMaskOptions, color_names, composite_name, display_mode, duotone_channel_name, joint_alpha, target_layer_mask_on_redo,
+};
 pub(crate) use view::{
-    RedoView, activate_colors_after_delete, fix_view, is_lone_ink, keep_inactive_row_for_undo, keep_step_view, keep_view_for_undo, keep_view_for_undo_and_redo,
-    pass_quick_mask_row, restore_view_after_redo, restore_view_after_undo, view_before_step,
+    RedoView, activate_colors_after_delete, drop_missing_mask_target, fix_view, is_lone_ink, keep_inactive_row_for_undo, keep_step_view, keep_view_for_undo,
+    keep_view_for_undo_and_redo, pass_quick_mask_row, restore_view_after_redo, restore_view_after_undo, target_new_mask_over_alpha, view_before_step,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -314,7 +339,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             r##"{"name":str?,"color":"#rrggbb"="#ff0000","solidity":0..100=0,"fromSelection":bool=true}"##,
-            limit::active_has_room,
+            can_new_spot,
             new_spot
         ),
         spec!(
